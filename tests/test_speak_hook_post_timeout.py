@@ -112,6 +112,9 @@ def test_speak_hook_timeout_survives_a_stalled_upload(monkeypatch, caplog):
         lambda: (lambda message_id: pcm_queue, lambda message_id: (24000, 1)),
     )
 
+    # 普段は先に渡す量を抑えているので溢れない。ここでは抑えを外して、相手が
+    # 読まないままソケットが溢れた場面を作る。
+    monkeypatch.setattr(speak_hook, "_MAX_UNPLAYED_SECONDS", float("inf"))
     # 送信中の待ち時間が _STALL_SECONDS より短ければ、ここで切れる。
     monkeypatch.setattr(speak_hook, "_PCM_POST_TIMEOUT", (_STALL_SECONDS * 2, 30))
 
