@@ -35,6 +35,7 @@ docs/intent/stackchan_vessel.md (SAIVerse 本体側) v0.5 §C-1
 import logging
 import sys
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterator, Optional
@@ -67,8 +68,19 @@ _VOICE_TTS_SAMPLE_RATE = 32000
 # (2026-11-23、connect=5 で 5 秒を超える発話が約 5.0 秒で切れた報告)。
 # だから connect にも発話の最大長 (5 分) ぶんを入れる。送り先は SAIVerse が
 # 同じ PC で起動した gateway (127.0.0.1) なので、繋がらないときはすぐ断られ、
-# 接続を長く待つ場面は無い。
+# 接続を長く待つ場面は無い。今は先に渡す量を _MAX_UNPLAYED_SECONDS に抑えて
+# いるので普段は詰まらないが、gateway が別の声を鳴らし終えるのを待つあいだ
+# などには詰まりうるので、この値は残す。
 _PCM_POST_TIMEOUT = (300, 300)
+
+# gateway に渡してよい「まだ鳴っていない音」の上限 (秒)。渡した音は取り消せず、
+# 返事が途中経過から最終回答へ切り替わったときや、別の発話に割り込まれたときに、
+# そのぶんだけ古い声が鳴り続ける。残りは voice-tts の Queue に置いておけば、
+# 切り替えのときに voice-tts (audio_stream.rewind_pcm_stream) が捨てられる。
+# 小さくしすぎると、SAIVerse の処理が混んで送るのが遅れたときに声が途切れる。
+_MAX_UNPLAYED_SECONDS = 1.0
+# 一度に渡す量 (秒)。一文が丸ごと一つの断片で来るエンジンでは、刻んで渡す。
+_SEND_PIECE_SECONDS = 0.1
 
 
 # ----- vessel 単位 in-flight POST tracking (Phase 1: FIFO wait chain) -----
@@ -248,19 +260,50 @@ def _wait_first_chunk(queue, timeout_s: float = 60.0) -> bytes | None:
     return first
 
 
+class _SendPacer:
+    """gateway に渡した音が鳴り終わる時刻を見積もり、先に渡しすぎないようにする。
+
+    gateway は音を再生の速さで機体へ送り、音が途絶えたら次の音が来た時点から
+    時刻を数え直す (stackchan-mcp の send_pcm_stream)。ここでも同じ数え方をする。
+    だから、文と文の間に無音が空いても、その後でまとめて送ることはない。
+    """
+
+    def __init__(self, sample_rate: int) -> None:
+        self._bytes_per_second = sample_rate * 2  # 16-bit mono
+        self.piece_bytes = max(2, int(sample_rate * _SEND_PIECE_SECONDS) * 2)
+        self._played_out_at = time.monotonic()
+
+    def wait_for_room(self, abort_event: threading.Event) -> None:
+        """次の一片を渡しても上限を超えなくなるまで待つ。abort されたらすぐ戻る。"""
+        unplayed = self._played_out_at - time.monotonic()
+        wait = unplayed + _SEND_PIECE_SECONDS - _MAX_UNPLAYED_SECONDS
+        if wait > 0:
+            abort_event.wait(wait)
+
+    def sent(self, size: int) -> None:
+        self._played_out_at = (
+            max(self._played_out_at, time.monotonic()) + size / self._bytes_per_second
+        )
+
+
 def _pcm_iterator_after_first(
     first_chunk: bytes,
     queue,
     message_id: str = "?",
     abort_event: Optional[threading.Event] = None,
+    sample_rate: int = _VOICE_TTS_SAMPLE_RATE,
 ) -> Iterator[bytes]:
     """``_wait_first_chunk`` で先取りした最初の chunk + 続きの queue
     を結合した sync iterator を返す。
 
     POST 開始時点で確実に最初の chunk が yield されるので chunked
-    transfer の最初の data 送信までの idle が短く済む。以降は voice-tts
-    の連続生成 cadence (= 30 kHz mono 16-bit @ realtime = 60 KB/s) に
-    乗って chunk が流れる。
+    transfer の最初の data 送信までの idle が短く済む。
+
+    以降は、まだ鳴っていない音が ``_MAX_UNPLAYED_SECONDS`` に収まるように
+    渡す。空きができるのを待ってから queue を取りに行くので、渡せない音は
+    queue に残り、切り替えのときに voice-tts が捨てられる。voice-tts は音を
+    ``_SEND_PIECE_SECONDS`` と同じくらいに刻んで queue に入れる。刻まない古い
+    voice-tts のときは、受け取った大きな chunk をここで刻んで渡す。
 
     観測用ログ (Phase 1' 残課題「発話末尾切れ」検証用): voice-tts の
     投入 pace が realtime かどうか、iterator が None sentinel まで
@@ -268,31 +311,40 @@ def _pcm_iterator_after_first(
     server response 返却までの遅延を測るための時刻情報を残す。
     """
     from queue import Empty
-    import time
 
+    if abort_event is None:
+        abort_event = threading.Event()
+    pacer = _SendPacer(sample_rate)
     start_t = time.monotonic()
-    total_bytes = len(first_chunk)
-    chunk_count = 1
-    if abort_event is not None and abort_event.is_set():
-        # 起動直後に既に abort されているケース (= 連続発話が高速に来た)。
-        # first_chunk すら yield せずに終端する。
-        LOGGER.info(
-            "stackchan speak_hook[%s]: aborted before first yield",
-            message_id,
-        )
-        return
-    LOGGER.debug(
-        "stackchan speak_hook[%s]: iter yield #%d t=+%.2fs bytes=%d cum=%d",
-        message_id, chunk_count, 0.0, len(first_chunk), total_bytes,
-    )
-    yield first_chunk
+    total_bytes = 0
+    chunk_count = 0
+    chunk: Optional[bytes] = first_chunk
     # abort signal を頻繁にチェックするため queue.get は 1 秒ずつポーリング
     # する。 連続 idle が _MAX_IDLE_SECONDS を超えたら voice-tts 側が死んだ
     # と判断して諦める (= 旧来の 120s 1 発 wait と同じ実効動作)。
     _MAX_IDLE_SECONDS = 120.0
     idle_seconds = 0.0
     while True:
-        if abort_event is not None and abort_event.is_set():
+        # 受け取った chunk を刻んで渡す。
+        while chunk:
+            pacer.wait_for_room(abort_event)
+            if abort_event.is_set():
+                break
+            piece, chunk = chunk[:pacer.piece_bytes], chunk[pacer.piece_bytes:]
+            chunk_count += 1
+            total_bytes += len(piece)
+            # 連続 chunk のログは uniform 間隔で間引く (= 多すぎ防止)。
+            if chunk_count <= 3 or (chunk_count % 20 == 0):
+                LOGGER.debug(
+                    "stackchan speak_hook[%s]: iter yield #%d t=+%.2fs bytes=%d cum=%d",
+                    message_id, chunk_count, time.monotonic() - start_t,
+                    len(piece), total_bytes,
+                )
+            pacer.sent(len(piece))
+            yield piece
+        # 次の一片を渡せるようになってから queue を取りに行く。
+        pacer.wait_for_room(abort_event)
+        if abort_event.is_set():
             # 後発の persona_speak が来て preempt された。 ここで return すると
             # requests.post の body が終端、 gateway が tts_lock を解放する。
             LOGGER.info(
@@ -322,18 +374,6 @@ def _pcm_iterator_after_first(
                 message_id, time.monotonic() - start_t, chunk_count, total_bytes,
             )
             return
-        if chunk:
-            chunk_count += 1
-            total_bytes += len(chunk)
-            # 連続 chunk のログは uniform 間隔で間引く (= 多すぎ防止)。
-            # voice-tts の投入 pace を測れる粒度として 0.5 秒毎に出す。
-            elapsed = time.monotonic() - start_t
-            if chunk_count <= 3 or (chunk_count % 20 == 0):
-                LOGGER.debug(
-                    "stackchan speak_hook[%s]: iter yield #%d t=+%.2fs bytes=%d cum=%d",
-                    message_id, chunk_count, elapsed, len(chunk), total_bytes,
-                )
-            yield chunk
 
 
 def _post_pcm_in_background(
@@ -509,6 +549,7 @@ def _post_pcm_in_background(
                 data=_pcm_iterator_after_first(
                     first_chunk, queue, message_id,
                     abort_event=state.abort_requested,
+                    sample_rate=sample_rate,
                 ),
                 headers=headers,
                 # 送信中にも connect の値が効く。理由は _PCM_POST_TIMEOUT の説明。
